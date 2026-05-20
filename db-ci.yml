@@ -1,0 +1,161 @@
+# =============================================================================
+# File    : .github/workflows/db-ci.yml
+# Author  : Harikrishnan Rajaram | Team: Nagi / Ejaz / Lidiya
+# Purpose : CI pipeline -- shadow DB build ONCE per DB change.
+# RULES   : Invoke-DatabaseBuild ONLY in build_artifact job.
+#
+# V3.1 FIX:
+#   [R6] Build-DbArtifact.ps1 now receives -MigrationsFolder explicitly and
+#        uses it as InputFolder for Invoke-DatabaseBuild (not -ProjectPath).
+#        The YAML already passed both; the script fix makes it correct.
+# =============================================================================
+
+name: db-ci-build-artifact
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "database/**"
+  push:
+    branches: [ main ]
+    paths:
+      - "database/**"
+  workflow_dispatch:
+
+env:
+  DB_FOLDER:             "database"
+  SCA_MODULE_VERSION:    "4.3.21156"
+  SQLSERVER_MODULE_VER:  "22.3.0"
+  ARTIFACT_NAME:         "db-artifact"
+  BASELINE_FOLDER:       "database/baseline"
+  MIGRATIONS_FOLDER:     "database/migrations"
+  EXPECTED_SVC_ACCOUNT:  "SCUSA\svc-gluon-pipeline"
+
+permissions:
+  contents: read
+
+jobs:
+
+  # ── JOB 1: detect ────────────────────────────────────────────────────────────
+  detect:
+    name: "Gate: Detect DB File Changes"
+    runs-on: [self-hosted, scusa-test]
+    outputs:
+      db_changed: ${{ steps.detect.outputs.db_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect DB changes
+        id: detect
+        shell: pwsh
+        run: |
+          ./database/scripts/powershell/Detect-DbChanges.ps1 `
+            -BaseRef "${{ github.event.pull_request.base.sha || github.event.before }}" `
+            -HeadRef "${{ github.sha }}" `
+            -DbFolder "${{ env.DB_FOLDER }}"
+
+  # ── JOB 2: build_artifact ────────────────────────────────────────────────────
+  build_artifact:
+    name: "Build: Shadow DB + Artifact"
+    needs: detect
+    if: needs.detect.outputs.db_changed == 'true'
+    runs-on: [self-hosted, scusa-test]
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate pipeline service account
+        shell: pwsh
+        run: |
+          $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          Write-Host "Running as: $currentUser"
+          if ("${{ env.EXPECTED_SVC_ACCOUNT }}" -and ($currentUser -ne "${{ env.EXPECTED_SVC_ACCOUNT }}")) {
+            Write-Warning "SERVICE ACCOUNT MISMATCH: expected '${{ env.EXPECTED_SVC_ACCOUNT }}', got '$currentUser'"
+          } else { Write-Host "Service account OK." }
+
+      - name: Validate CI build secrets
+        shell: pwsh
+        env:
+          SCA_BUILD_SERVER: ${{ secrets.SCA_BUILD_SERVER }}
+          SCA_BUILD_DB:     ${{ secrets.SCA_BUILD_DB }}
+          SCA_BUILD_USER:   ${{ secrets.SCA_BUILD_USER }}
+          SCA_BUILD_PASS:   ${{ secrets.SCA_BUILD_PASS }}
+        run: |
+          $missing = @()
+          if (-not $env:SCA_BUILD_SERVER) { $missing += 'SCA_BUILD_SERVER' }
+          if (-not $env:SCA_BUILD_DB)     { $missing += 'SCA_BUILD_DB' }
+          if (-not $env:SCA_BUILD_USER)   { $missing += 'SCA_BUILD_USER' }
+          if (-not $env:SCA_BUILD_PASS)   { $missing += 'SCA_BUILD_PASS' }
+          if ($missing.Count -gt 0) {
+            throw "MISSING SECRETS: $($missing -join ', '). Configure in repo Settings > Secrets."
+          }
+          Write-Host "All secrets present. Build server: $env:SCA_BUILD_SERVER"
+
+      - name: Cache SqlChangeAutomation module
+        id: sca-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\Documents\PowerShell\Modules\SqlChangeAutomation
+            ~\Documents\WindowsPowerShell\Modules\SqlChangeAutomation
+          key: sca-module-${{ env.SCA_MODULE_VERSION }}-${{ runner.os }}
+
+      - name: Install SqlChangeAutomation (cache miss only)
+        if: steps.sca-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module SqlChangeAutomation `
+            -RequiredVersion ${{ env.SCA_MODULE_VERSION }} `
+            -Scope CurrentUser -Force -AllowClobber
+
+      - name: Cache SqlServer module (Invoke-SqlCmd)
+        id: sqlserver-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\Documents\PowerShell\Modules\SqlServer
+            ~\Documents\WindowsPowerShell\Modules\SqlServer
+          key: sqlserver-module-${{ env.SQLSERVER_MODULE_VER }}-${{ runner.os }}
+
+      - name: Validate / Install SqlServer module
+        shell: pwsh
+        run: |
+          $existing = Get-Module -ListAvailable -Name SqlServer | Select-Object -First 1
+          if ($existing) {
+            Write-Host "SqlServer v$($existing.Version) found. Invoke-SqlCmd: $(if (Get-Command Invoke-SqlCmd -EA SilentlyContinue) {'YES'} else {'NO'})"
+          } else {
+            Write-Warning "SqlServer module not found -- installing from PSGallery"
+            Set-PSRepository PSGallery -InstallationPolicy Trusted
+            Install-Module SqlServer -RequiredVersion ${{ env.SQLSERVER_MODULE_VER }} `
+              -Scope CurrentUser -Force -AllowClobber
+          }
+
+      - name: Build and validate DB artifact
+        shell: pwsh
+        env:
+          SCA_BUILD_SERVER: ${{ secrets.SCA_BUILD_SERVER }}
+          SCA_BUILD_DB:     ${{ secrets.SCA_BUILD_DB }}
+          SCA_BUILD_USER:   ${{ secrets.SCA_BUILD_USER }}
+          SCA_BUILD_PASS:   ${{ secrets.SCA_BUILD_PASS }}
+        run: |
+          # [R6] -MigrationsFolder is passed so Invoke-DatabaseBuild uses ONLY migrations/
+          # NOT the full project folder (which caused object-not-in-shadow-DB errors)
+          ./database/scripts/powershell/Build-DbArtifact.ps1 `
+            -ProjectPath        "${{ env.DB_FOLDER }}" `
+            -BaselineFolder     "${{ env.BASELINE_FOLDER }}" `
+            -MigrationsFolder   "${{ env.MIGRATIONS_FOLDER }}" `
+            -PackageOut         "./out" `
+            -Version            "${{ github.run_number }}-${{ github.sha }}"
+
+      - name: Upload DB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name:              ${{ env.ARTIFACT_NAME }}
+          path:              ./out/*.nupkg
+          retention-days:    30
+          if-no-files-found: error
+          compression-level: 0

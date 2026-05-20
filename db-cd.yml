@@ -1,0 +1,210 @@
+# =============================================================================
+# File    : .github/workflows/db-cd.yml
+# Author  : Harikrishnan Rajaram | Team: Nagi / Ejaz / Lidiya
+# FORBIDDEN: Invoke-DatabaseBuild
+#
+# V3.1 CHANGES:
+#   [R2] Artifact download path fixed to ./artifact (flat, no subdir) using
+#        merge-multiple to avoid the subdirectory issue in download-artifact@v4
+#   [R1/R3/R5] Deploy step now passes -ArtifactPath with recursive search note
+#   SINGLE ENV: matrix removed -- deploys to one environment (DEPLOY_ENV)
+#   ROLLBACK: on-failure can trigger db-rollback.yml automatically
+# =============================================================================
+
+name: db-cd-deploy-artifact
+
+on:
+  workflow_run:
+    workflows: ["db-ci-build-artifact"]
+    types: [completed]
+
+env:
+  ARTIFACT_NAME:         "db-artifact"
+  SCA_MODULE_VERSION:    "4.3.21156"
+  SQLSERVER_MODULE_VER:  "22.3.0"
+  EXPECTED_SVC_ACCOUNT:  "SCUSA\svc-gluon-pipeline"
+  # Single environment -- change this to target a different environment
+  DEPLOY_ENV:            "dev"
+
+permissions:
+  contents: read
+  actions:  write    # needed to trigger rollback workflow on failure
+
+jobs:
+
+  deploy:
+    name: "Deploy to ${{ env.DEPLOY_ENV }}"
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: [self-hosted, scusa-test]
+    timeout-minutes: 20
+    environment: ${{ env.DEPLOY_ENV }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate pipeline service account
+        shell: pwsh
+        run: |
+          $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          Write-Host "Running as: $currentUser (env: ${{ env.DEPLOY_ENV }})"
+          if ("${{ env.EXPECTED_SVC_ACCOUNT }}" -and ($currentUser -ne "${{ env.EXPECTED_SVC_ACCOUNT }}")) {
+            Write-Warning "ACCOUNT MISMATCH: expected '${{ env.EXPECTED_SVC_ACCOUNT }}', got '$currentUser'"
+          } else { Write-Host "Service account OK." }
+
+      # [R2] FIXED: merge-multiple: true flattens the downloaded artifact
+      # so ./artifact/*.nupkg is directly accessible without subdirectory.
+      # Without this, download-artifact@v4 creates ./artifact/db-artifact/GLUON.*.nupkg
+      # and the non-recursive script search in V3 found nothing.
+      - name: Download DB artifact from CI run
+        uses: actions/download-artifact@v4
+        with:
+          name:           ${{ env.ARTIFACT_NAME }}
+          path:           ./artifact
+          run-id:         ${{ github.event.workflow_run.id }}
+          github-token:   ${{ secrets.GITHUB_TOKEN }}
+          merge-multiple: true   # [R2] flattens artifact -- no subdirectory
+
+      # Verify artifact landed correctly after download
+      - name: Confirm artifact download
+        shell: pwsh
+        run: |
+          $nupkg = Get-ChildItem -Path "./artifact" -Filter "*.nupkg" -Recurse | Select-Object -First 1
+          if (-not $nupkg) {
+            Write-Host "Contents of ./artifact:"
+            Get-ChildItem -Path "./artifact" -Recurse | ForEach-Object { Write-Host " $($_.FullName)" }
+            throw "Artifact download failed: no .nupkg found in ./artifact"
+          }
+          Write-Host "Artifact confirmed: $($nupkg.FullName) ($([math]::Round($nupkg.Length/1KB,1)) KB)"
+
+      - name: Validate environment pre-flight
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', toUpper(env.DEPLOY_ENV))] }}
+          DB_NAME:   ${{ secrets[format('{0}_DB_NAME',   toUpper(env.DEPLOY_ENV))] }}
+          DB_USER:   ${{ secrets[format('{0}_DB_USER',   toUpper(env.DEPLOY_ENV))] }}
+          DB_PASS:   ${{ secrets[format('{0}_DB_PASS',   toUpper(env.DEPLOY_ENV))] }}
+        run: |
+          $missing = @()
+          if (-not $env:DB_SERVER) { $missing += 'DB_SERVER' }
+          if (-not $env:DB_NAME)   { $missing += 'DB_NAME' }
+          if (-not $env:DB_USER)   { $missing += 'DB_USER' }
+          if (-not $env:DB_PASS)   { $missing += 'DB_PASS' }
+          if ($missing.Count -gt 0) {
+            throw "PRE-FLIGHT: Missing secrets for '${{ env.DEPLOY_ENV }}': $($missing -join ', ')"
+          }
+          Write-Host "Testing $env:DB_SERVER:1433 ..."
+          $tcp = Test-NetConnection -ComputerName $env:DB_SERVER -Port 1433 -WarningAction SilentlyContinue
+          if (-not $tcp.TcpTestSucceeded) {
+            throw "PRE-FLIGHT: Cannot reach $env:DB_SERVER on port 1433."
+          }
+          Write-Host "Pre-flight PASSED."
+
+      - name: Cache SqlChangeAutomation module
+        id: sca-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\Documents\PowerShell\Modules\SqlChangeAutomation
+            ~\Documents\WindowsPowerShell\Modules\SqlChangeAutomation
+          key: sca-module-${{ env.SCA_MODULE_VERSION }}-${{ runner.os }}
+
+      - name: Install SqlChangeAutomation (cache miss only)
+        if: steps.sca-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module SqlChangeAutomation `
+            -RequiredVersion ${{ env.SCA_MODULE_VERSION }} `
+            -Scope CurrentUser -Force -AllowClobber
+
+      - name: Cache SqlServer module (Invoke-SqlCmd)
+        id: sqlserver-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\Documents\PowerShell\Modules\SqlServer
+            ~\Documents\WindowsPowerShell\Modules\SqlServer
+          key: sqlserver-module-${{ env.SQLSERVER_MODULE_VER }}-${{ runner.os }}
+
+      - name: Validate / Install SqlServer module
+        shell: pwsh
+        run: |
+          $existing = Get-Module -ListAvailable -Name SqlServer | Select-Object -First 1
+          if ($existing) {
+            Write-Host "SqlServer v$($existing.Version). Invoke-SqlCmd: $(if (Get-Command Invoke-SqlCmd -EA SilentlyContinue) {'YES'} else {'NO'})"
+          } else {
+            Write-Warning "Installing SqlServer from PSGallery"
+            Set-PSRepository PSGallery -InstallationPolicy Trusted
+            Install-Module SqlServer -RequiredVersion ${{ env.SQLSERVER_MODULE_VER }} `
+              -Scope CurrentUser -Force -AllowClobber
+          }
+
+      # [R1/R2/R3/R4/R5/R7] All fixes applied inside Deploy-SchemaArtifact.ps1 V3.1
+      - name: Deploy schema -- direct artifact publish, NO shadow DB
+        id: deploy_schema
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', toUpper(env.DEPLOY_ENV))] }}
+          DB_NAME:   ${{ secrets[format('{0}_DB_NAME',   toUpper(env.DEPLOY_ENV))] }}
+          DB_USER:   ${{ secrets[format('{0}_DB_USER',   toUpper(env.DEPLOY_ENV))] }}
+          DB_PASS:   ${{ secrets[format('{0}_DB_PASS',   toUpper(env.DEPLOY_ENV))] }}
+        run: |
+          ./database/scripts/powershell/Deploy-SchemaArtifact.ps1 `
+            -ArtifactPath  "./artifact" `
+            -Server        "$env:DB_SERVER" `
+            -Database      "$env:DB_NAME" `
+            -User          "$env:DB_USER" `
+            -Password      "$env:DB_PASS" `
+            -SqlTimeoutSec 600
+
+      - name: Deploy reference data (MERGE scripts)
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', toUpper(env.DEPLOY_ENV))] }}
+          DB_NAME:   ${{ secrets[format('{0}_DB_NAME',   toUpper(env.DEPLOY_ENV))] }}
+          DB_USER:   ${{ secrets[format('{0}_DB_USER',   toUpper(env.DEPLOY_ENV))] }}
+          DB_PASS:   ${{ secrets[format('{0}_DB_PASS',   toUpper(env.DEPLOY_ENV))] }}
+        run: |
+          ./database/scripts/powershell/Deploy-ReferenceData.ps1 `
+            -ReferenceDataPath "./database/reference-data" `
+            -Server            "$env:DB_SERVER" `
+            -Database          "$env:DB_NAME" `
+            -User              "$env:DB_USER" `
+            -Password          "$env:DB_PASS"
+
+      # On failure: log + auto-trigger rollback workflow
+      - name: On failure -- log and trigger rollback
+        if: failure()
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', toUpper(env.DEPLOY_ENV))] }}
+          GH_TOKEN:  ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $msg = "DEPLOY FAILED | Env: ${{ env.DEPLOY_ENV }} | Server: $env:DB_SERVER" +
+                 " | Run: ${{ github.run_id }} | SHA: ${{ github.sha }}"
+          Write-Host "##[error]$msg"
+          $logPath = "C:\DeployLogs\gluon-deploy-failures.log"
+          if (Test-Path (Split-Path $logPath)) {
+            "$((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) $msg" | Out-File $logPath -Append
+          }
+          Write-Host "Triggering rollback workflow for env: ${{ env.DEPLOY_ENV }}"
+          # Trigger rollback via GitHub API (requires GH_TOKEN with actions:write)
+          $body = ConvertTo-Json @{
+            ref    = "${{ github.ref }}"
+            inputs = @{
+              environment   = "${{ env.DEPLOY_ENV }}"
+              rollback_mode = "auto"
+              failed_run_id = "${{ github.run_id }}"
+            }
+          }
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = "application/vnd.github+json"
+          }
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/actions/workflows/db-rollback.yml/dispatches" `
+              -Method Post -Headers $headers -Body $body -ContentType "application/json"
+            Write-Host "Rollback workflow triggered."
+          } catch {
+            Write-Warning "Rollback trigger failed (manual rollback required): $_"
+          }

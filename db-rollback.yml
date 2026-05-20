@@ -1,0 +1,196 @@
+# =============================================================================
+# File    : .github/workflows/db-rollback.yml
+# Author  : TCS CoE/Harikrishnan Rajaram
+# Purpose : Roll back the database to the artifact from a previous successful run.
+#           Can be triggered MANUALLY or AUTOMATICALLY by the failure step in db-cd.yml.
+#
+# USAGE:
+#   MANUAL:
+#     1. Go to Actions > db-rollback > Run workflow
+#     2. Set environment (e.g. dev)
+#     3. Set rollback_run_id = the run ID of the last KNOWN GOOD deployment
+#        (find it in Actions > db-cd-deploy-artifact > successful runs)
+#     4. Set rollback_mode = manual
+#     5. Optionally provide rollback_sql_script path for pre-rollback data fixes
+#
+#   AUTOMATIC (triggered by db-cd.yml on failure):
+#     db-cd.yml calls the GitHub API to dispatch this workflow with:
+#       rollback_mode = auto
+#       failed_run_id = the run that failed (for logging)
+#     The auto mode re-deploys the LAST SUCCESSFUL artifact.
+#
+# HOW ROLLBACK WORKS:
+#   1. Downloads the .nupkg artifact from the specified rollback_run_id
+#   2. Optionally executes a SQL rollback script (for data changes)
+#   3. Runs Deploy-SchemaArtifact.ps1 with BlockOnDrift=$false
+#      (drift is expected -- we are intentionally reverting)
+#   4. Writes rollback audit log entry
+# =============================================================================
+
+name: db-rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment to roll back"
+        type: choice
+        required: true
+        options: [dev, qa, uat, prod]
+        default: dev
+
+      rollback_run_id:
+        description: "Run ID of the artifact to roll BACK TO (from successful db-cd run)"
+        required: true
+
+      rollback_mode:
+        description: "manual = human-initiated | auto = triggered by deploy failure"
+        type: choice
+        required: true
+        options: [manual, auto]
+        default: manual
+
+      rollback_sql_script:
+        description: "Optional: path to a SQL script for pre-rollback data changes (e.g. database/rollback/RB-001.sql)"
+        required: false
+        default: ""
+
+      failed_run_id:
+        description: "Run ID that failed (auto mode only -- for audit trail)"
+        required: false
+        default: ""
+
+env:
+  ARTIFACT_NAME:        "db-artifact"
+  SCA_MODULE_VERSION:   "4.3.21156"
+  DEPLOY_ENV:           ${{ inputs.environment }}
+
+permissions:
+  contents: read
+  actions:  read
+
+jobs:
+
+  rollback:
+    name: "Rollback ${{ inputs.environment }} to run ${{ inputs.rollback_run_id }}"
+    runs-on: [self-hosted, scusa-test]
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}-rollback   # separate approval gate for prod
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rollback pre-flight log
+        shell: pwsh
+        run: |
+          Write-Host "=========================================="
+          Write-Host " ROLLBACK INITIATED"
+          Write-Host " Mode         : ${{ inputs.rollback_mode }}"
+          Write-Host " Environment  : ${{ inputs.environment }}"
+          Write-Host " Roll back TO : run ${{ inputs.rollback_run_id }}"
+          if ("${{ inputs.failed_run_id }}") {
+            Write-Host " Failed run   : ${{ inputs.failed_run_id }}"
+          }
+          Write-Host " Triggered by : ${{ github.actor }}"
+          Write-Host " Timestamp    : $((Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))"
+          Write-Host "=========================================="
+
+      # Download the artifact from the KNOWN GOOD run (rollback_run_id)
+      - name: Download rollback artifact from run ${{ inputs.rollback_run_id }}
+        uses: actions/download-artifact@v4
+        with:
+          name:           ${{ env.ARTIFACT_NAME }}
+          path:           ./artifact
+          run-id:         ${{ inputs.rollback_run_id }}
+          github-token:   ${{ secrets.GITHUB_TOKEN }}
+          merge-multiple: true
+
+      - name: Confirm rollback artifact
+        shell: pwsh
+        run: |
+          $nupkg = Get-ChildItem -Path "./artifact" -Filter "*.nupkg" -Recurse | Select-Object -First 1
+          if (-not $nupkg) { throw "Rollback artifact not found in ./artifact" }
+          Write-Host "Rolling back using: $($nupkg.Name) ($([math]::Round($nupkg.Length/1KB,1)) KB)"
+
+      - name: Cache SqlChangeAutomation module
+        id: sca-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\Documents\PowerShell\Modules\SqlChangeAutomation
+            ~\Documents\WindowsPowerShell\Modules\SqlChangeAutomation
+          key: sca-module-${{ env.SCA_MODULE_VERSION }}-${{ runner.os }}
+
+      - name: Install SqlChangeAutomation (cache miss only)
+        if: steps.sca-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module SqlChangeAutomation `
+            -RequiredVersion ${{ env.SCA_MODULE_VERSION }} `
+            -Scope CurrentUser -Force -AllowClobber
+
+      # Optional: run a SQL script BEFORE schema rollback for data changes
+      # (e.g. remove newly-inserted rows, restore dropped data)
+      - name: Execute pre-rollback SQL script (if provided)
+        if: ${{ inputs.rollback_sql_script != '' }}
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', toUpper(inputs.environment))] }}
+          DB_NAME:   ${{ secrets[format('{0}_DB_NAME',   toUpper(inputs.environment))] }}
+          DB_USER:   ${{ secrets[format('{0}_DB_USER',   toUpper(inputs.environment))] }}
+          DB_PASS:   ${{ secrets[format('{0}_DB_PASS',   toUpper(inputs.environment))] }}
+        run: |
+          $script = "${{ inputs.rollback_sql_script }}"
+          if (-not (Test-Path $script)) {
+            throw "Rollback SQL script not found: $script"
+          }
+          Write-Host "Executing pre-rollback script: $script"
+          & ./database/scripts/powershell/Invoke-Sql.ps1 `
+            -SqlFile  $script `
+            -Server   "$env:DB_SERVER" `
+            -Database "$env:DB_NAME" `
+            -User     "$env:DB_USER" `
+            -Password "$env:DB_PASS"
+          Write-Host "Pre-rollback script complete."
+
+      # Schema rollback -- apply the known-good artifact
+      # BlockOnDrift=$false because the current schema state (partial failed deploy)
+      # may differ from the artifact -- that IS the drift, and we want to proceed
+      - name: Apply rollback schema artifact
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', toUpper(inputs.environment))] }}
+          DB_NAME:   ${{ secrets[format('{0}_DB_NAME',   toUpper(inputs.environment))] }}
+          DB_USER:   ${{ secrets[format('{0}_DB_USER',   toUpper(inputs.environment))] }}
+          DB_PASS:   ${{ secrets[format('{0}_DB_PASS',   toUpper(inputs.environment))] }}
+        run: |
+          Write-Host "Applying rollback artifact to ${{ inputs.environment }}..."
+          ./database/scripts/powershell/Deploy-SchemaArtifact.ps1 `
+            -ArtifactPath  "./artifact" `
+            -Server        "$env:DB_SERVER" `
+            -Database      "$env:DB_NAME" `
+            -User          "$env:DB_USER" `
+            -Password      "$env:DB_PASS" `
+            -BlockOnDrift  $false `
+            -SqlTimeoutSec 600
+
+      - name: Rollback audit log
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', toUpper(inputs.environment))] }}
+        run: |
+          $entry = "$((Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))  ROLLBACK" +
+                   "  ENV=${{ inputs.environment }}" +
+                   "  SERVER=$env:DB_SERVER" +
+                   "  ROLLED_BACK_TO_RUN=${{ inputs.rollback_run_id }}" +
+                   "  MODE=${{ inputs.rollback_mode }}" +
+                   "  ACTOR=${{ github.actor }}" +
+                   "  SHA=${{ github.sha }}"
+          Write-Host $entry
+          $logPath = "C:\DeployLogs\gluon-rollbacks.log"
+          if (Test-Path (Split-Path $logPath)) {
+            $entry | Out-File $logPath -Append -Encoding UTF8
+            Write-Host "Rollback logged: $logPath"
+          }
+          Write-Host "ROLLBACK COMPLETE."

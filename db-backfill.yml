@@ -1,0 +1,59 @@
+# =============================================================================
+# File    : .github/workflows/db-backfill.yml
+# MANUAL TRIGGER ONLY -- never automatic.
+# FORBIDDEN: Invoke-DatabaseBuild | contents of migrations/
+# Always use dryRun: true first to verify row count.
+# =============================================================================
+
+name: db-backfill-account
+
+on:
+  workflow_dispatch:   # MANUAL TRIGGER ONLY
+    inputs:
+      environment:
+        description: "Target environment"
+        type: choice
+        required: true
+        options: [dev, qa, uat, prod]
+
+      batchSize:
+        description: "Rows per batch (DEV:5000 | QA/UAT:10000 | PROD:25000-50000)"
+        required: true
+        default: "10000"
+
+      delaySeconds:
+        description: "Pause between batches in seconds (1-5 recommended)"
+        required: true
+        default: "3"
+
+      dryRun:
+        description: "true = show pending row count only, no data changes"
+        type: boolean
+        default: false
+
+jobs:
+
+  backfill:
+    name: "Backfill Account -- ${{ inputs.environment }}"
+    runs-on: [self-hosted, scusa-test]
+    environment: ${{ inputs.environment }}-backfill   # prod-backfill requires approval
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Execute FK-safe batched backfill
+        shell: pwsh
+        env:
+          DB_SERVER: ${{ secrets[format('{0}_DB_SERVER', upper(inputs.environment))] }}
+          DB_NAME:   ${{ secrets[format('{0}_DB_NAME',   upper(inputs.environment))] }}
+          DB_USER:   ${{ secrets[format('{0}_DB_USER',   upper(inputs.environment))] }}
+          DB_PASS:   ${{ secrets[format('{0}_DB_PASS',   upper(inputs.environment))] }}
+        run: |
+          ./database/scripts/powershell/Deploy-BulkBackfill.ps1 `
+            -Server        "$env:DB_SERVER" `
+            -Database      "$env:DB_NAME" `
+            -User          "$env:DB_USER" `
+            -Password      "$env:DB_PASS" `
+            -BatchSize     ${{ inputs.batchSize }} `
+            -DelaySeconds  ${{ inputs.delaySeconds }} `
+            -DryRun        $${{ inputs.dryRun }}
